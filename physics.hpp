@@ -24,6 +24,7 @@ class Whip {
   public:
     static constexpr int n = 54;
     static constexpr double dt = 1. / 480;
+    static constexpr double lengthFactor = .90;
     using Points = std::array<Vec, n + 1>;
     Points p{}, v{};
     Vec grip;
@@ -41,7 +42,7 @@ class Whip {
 
     Whip(double width, double height, Vec mouse)
         : scale(.65 * std::clamp(std::min(width / 1580., height / 1080.), 0.45, 1.55)),
-          length(12 * scale), w(width), h(height) {
+          length(12 * scale * lengthFactor), w(width), h(height) {
         grip = clampGrip(mouse);
         side = grip.x > w * .65 ? -1 : 1;
         angle = side > 0 ? -.80 : -pi + .80;
@@ -59,25 +60,42 @@ class Whip {
         }
         trail.fill({p[n], 0});
     }
-    void flick() {
-        if (snap <= 0)
-            snap = .27;
+    void flick(Vec pointerDelta = {}) {
+        if (snap > 0)
+            return;
+        Vec d = gesture + pointerDelta;
+        if (d.norm() < 9 * scale)
+            d = {grip.x > w - (64 * scale * lengthFactor + n * length) ? -1. : 1., 0};
+        // Small aiming errors should still give a clean horizontal or vertical hit.
+        if (std::abs(d.y) < .32 * std::abs(d.x))
+            d.y = 0;
+        if (std::abs(d.x) < .32 * std::abs(d.y))
+            d.x = 0;
+        strikeDir = d * (1 / d.norm());
+        if (std::abs(strikeDir.x) > .1)
+            side = strikeDir.x > 0 ? 1 : -1;
+        strikeAngle = std::atan2(d.y, d.x);
+        snap = .32;
+        forwardPeak = 0;
+        pending = 0;
     }
     void step(Vec target) {
         auto old = p;
         Vec delta = (clampGrip(target) - grip).limit(6200 * scale * dt);
         grip = grip + delta;
         Vec motion = delta * (1. / (scale * dt));
+        gesture = gesture * (1 - dt / .075) + delta;
         // Damped wrist; a button press first winds up, then pitches forward.
         double aim = -.80 + .58 * std::tanh((motion.y + .42 * side * motion.x) / 1000);
-        if (snap > 0) {
-            aim += snap > .185 ? -1.1 : (snap > .09 ? 1.65 : 0);
-            snap -= dt;
-        }
         if (side < 0)
             aim = -pi - aim;
-        spin += dt * (1700 * (aim - angle) - 54 * spin);
-        angle += spin * dt;
+        if (snap > 0) {
+            snap = std::max(0., snap - dt);
+            aim = strikeAngle - side * 1.12 * smooth((snap - .185) / .065);
+        }
+        double stiffness = snap > 0 ? 70 : 41;
+        spin += dt * stiffness * (stiffness * std::remainder(aim - angle, 2 * pi) - 1.6 * spin);
+        angle = std::remainder(angle + spin * dt, 2 * pi);
         p[0] = anchor();
 
         for (int i = 1; i <= n; ++i) {
@@ -86,6 +104,8 @@ class Whip {
             p[i] = p[i] + v[i] * dt;
         }
         bend();
+        if (snap > 0)
+            guideStrike();
         // Extra iterations only when the wrist reverses fast enough to
         // stretch a short link or when the screen edge obstructs a correction.
         for (int k = 0; k < 10; ++k) {
@@ -123,7 +143,31 @@ class Whip {
     static constexpr double pi = 3.141592653589793;
     double w, h, side, spin = 0, snap = 0, cooldown = 0;
     double airCooldown = 0, waveCooldown = 0, windup = 0, pending = 0;
-    Vec pendingAt;
+    Vec pendingAt, gesture, strikeDir;
+    double strikeAngle = 0, forwardPeak = 0;
+
+    static double smooth(double t) {
+        t = std::clamp(t, 0., 1.);
+        return t * t * (3 - 2 * t);
+    }
+
+    void guideStrike() {
+        // Send a shrinking loop down the lash. Blend its moving target into
+        // the free simulation before solving lengths and edge contacts.
+        double phase = std::clamp((.25 - snap) / .18, 0., 1.);
+        double front = .04 + 1.12 * phase * phase;
+        double strength = .30 * smooth((.285 - snap) / .09) * smooth(snap / .025);
+        Vec goal = p[0];
+        double loopWidth = .20 - .13 * phase;
+        double turn = 1.95 + 1.05 * smooth(phase / .78);
+        for (int i = 1; i <= n; ++i) {
+            double bendAngle = turn * smooth(.5 + (double(i) / n - front) / (2 * loopWidth));
+            goal = goal + direction(strikeAngle + side * bendAngle) * length;
+            Vec error = goal - p[i];
+            double damping = .28 * smooth((.305 - snap) / .05) * (1 - smooth(phase / .38));
+            p[i] = p[i] + (error * strength).limit(scale * (6 + 30 * phase)) - v[i] * (damping * dt);
+        }
+    }
 
     void effects(double handSpeed) {
         cooldown = std::max(0., cooldown - dt);
@@ -142,10 +186,22 @@ class Whip {
         std::move(trail.begin() + 1, trail.end(), trail.begin());
         trail.back() = {p[n], std::clamp((speed - 2900) / 5300, 0., 1.)};
         bool overtaking = speed > 1.25 * v[0].norm() / scale;
+        // Ignore the return stroke. The crack belongs at the forward end.
+        if (snap > 0) {
+            Vec reach = p[n] - p[0];
+            if (reach.dot(strikeDir) < .85 * n * length)
+                return;
+            forwardPeak = std::max(forwardPeak, v[n].dot(strikeDir) / scale);
+            if (reach.dot(strikeDir) < .985 * n * length ||
+                std::abs(reach.dot(strikeDir.normal())) > .015 * n * length)
+                return;
+            speed = forwardPeak;
+            overtaking = speed > 1.25 * v[0].norm() / scale;
+        }
         // Let a fast tip build to a sonic crack before playing a softer one.
         if (speed > 8000 && overtaking && windup > 0 && waveCooldown == 0) {
             shockAt = crackAt = p[n];
-            shockDir = v[n] * (1. / v[n].norm());
+            shockDir = snap > 0 ? strikeDir : v[n] * (1. / v[n].norm());
             wave = flash = 1;
             ++booms;
             ++cracks;
@@ -160,7 +216,7 @@ class Whip {
                 flash = 1;
                 cooldown = .22;
             }
-        } else if (speed > 5200 && overtaking && cooldown == 0) {
+        } else if (speed > 5200 && overtaking && windup > 0 && cooldown == 0) {
             pendingAt = p[n];
             pending = .025;
         }
@@ -170,7 +226,7 @@ class Whip {
         double m = std::min(74 * scale, .48 * std::min(w, h));
         return {std::clamp(q.x, m, w - m), std::clamp(q.y, m, h - m)};
     }
-    Vec anchor() const { return grip + direction(angle) * (64 * scale); }
+    Vec anchor() const { return grip + direction(angle) * (64 * scale * lengthFactor); }
     static void bounce(double &normal, double &tangent) {
         tangent -= std::clamp(tangent, -.48 * std::abs(normal), .48 * std::abs(normal));
         normal *= std::abs(normal) > 70 ? -.20 : 0.;

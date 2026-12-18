@@ -189,7 +189,7 @@ inline void draw(cairo_t *c, const Whip &rope) {
     cairo_save(c);
     cairo_translate(c, rope.grip.x, rope.grip.y);
     cairo_rotate(c, rope.angle);
-    cairo_scale(c, s, s);
+    cairo_scale(c, s * Whip::lengthFactor, s);
     grip(c);
     cairo_restore(c);
 

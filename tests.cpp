@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     Vec base{800, 300};
     Whip whip(1920, 1080, base);
     assert(std::abs(whip.scale - .65) < 1e-9);
-    assert(std::abs(whip.length * Whip::n - 421.2) < 1e-6);
+    assert(std::abs(whip.length * Whip::n - 379.08) < 1e-6);
     double peak = 0, error = 0;
     for (int i = 0; i < 480 * 8; ++i) {
         whip.step(base);
@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Rest: %.1f px/s, maximum length error %.5f px\n", whip.v.back().norm(), error);
     assert(whip.cracks == 0 && whip.v.back().norm() < 50 && error < .01);
-    assert(whip.p.back().y > base.y + 500 * whip.scale);
+    assert(whip.p.back().y > base.y + 440 * whip.scale);
     whip.flick();
     for (int i = 0; i < 480; ++i) {
         whip.step(base);
@@ -73,6 +73,22 @@ int main(int argc, char **argv) {
     assert(whip.cracks > count);
     assert(whip.booms > booms);
     assert(std::abs(whip.shockDir.norm() - 1) < 1e-6);
+    for (Vec aim : {Vec{1, 0}, Vec{-1, 0}, Vec{0, 1}, Vec{0, -1}, Vec{.8, -.6}, Vec{-.6, .8}}) {
+        Vec origin{960, 540};
+        Whip strike(1920, 1080, origin);
+        for (int i = 0; i < 40; ++i)
+            strike.step(origin + aim * i);
+        origin = origin + aim * 39;
+        strike.flick();
+        for (int i = 0; i < 145; ++i) {
+            strike.step(origin);
+            check(strike);
+        }
+        Vec end = strike.p.back() - origin;
+        assert(end.dot(aim) > 416 && std::abs(end.dot(aim.normal())) < 1);
+        assert(strike.booms == 1 && strike.shockDir.dot(aim) > .999);
+        assert((strike.shockAt - strike.p.back()).norm() < 8);
+    }
     Whip gentle(1920, 1080, base);
     for (int i = 0; i < 1440; ++i)
         gentle.step(base + Vec{90 * std::sin(.004 * i), 30 * std::sin(.01 * i)});

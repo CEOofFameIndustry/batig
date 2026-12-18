@@ -124,7 +124,7 @@ struct Overlay {
                 if (e->button == GDK_BUTTON_SECONDARY)
                     gtk_widget_destroy(widget);
                 else if (e->button == GDK_BUTTON_PRIMARY && self->whip)
-                    self->whip->flick();
+                    self->whip->flick(Vec{e->x, e->y} - self->last);
                 return TRUE;
             }),
             this);
