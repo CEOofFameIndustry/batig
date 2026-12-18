@@ -61,7 +61,7 @@ class Whip {
         trail.fill({p[n], 0});
     }
     void flick(Vec pointerDelta = {}) {
-        if (snap > 0)
+        if (snap > 0 && !clickHit)
             return;
         Vec d = gesture + pointerDelta;
         if (d.norm() < 9 * scale)
@@ -75,9 +75,12 @@ class Whip {
         if (std::abs(strikeDir.x) > .1)
             side = strikeDir.x > 0 ? 1 : -1;
         strikeAngle = std::atan2(d.y, d.x);
-        snap = .32;
+        snap = .34;
         forwardPeak = 0;
-        pending = 0;
+        clickHit = false;
+        stroke = flight = {};
+        sweep = {};
+        sinceRelease = 1;
     }
     void step(Vec target) {
         auto old = p;
@@ -85,6 +88,13 @@ class Whip {
         grip = grip + delta;
         Vec motion = delta * (1. / (scale * dt));
         gesture = gesture * (1 - dt / .075) + delta;
+        double speed = motion.norm();
+        double drive = smooth(speed / 850.);
+        // Loosen normal swings slightly, keeping the brake at rest and on extreme swipes.
+        double extraCurl = .10 * drive * (1 - smooth((speed - 3200) / 1500));
+        // Limit extreme mouse jumps without towing the tip on normal strokes.
+        double coupling = 28 * smooth((speed - 5000) / 1200);
+        activity += (drive - activity) * (drive > activity ? .4 : .04);
         // Damped wrist; a button press first winds up, then pitches forward.
         double aim = -.80 + .58 * std::tanh((motion.y + .42 * side * motion.x) / 1000);
         if (side < 0)
@@ -93,13 +103,25 @@ class Whip {
             snap = std::max(0., snap - dt);
             aim = strikeAngle - side * 1.12 * smooth((snap - .185) / .065);
         }
-        double stiffness = snap > 0 ? 70 : 41;
-        spin += dt * stiffness * (stiffness * std::remainder(aim - angle, 2 * pi) - 1.6 * spin);
+        double stiffness = snap > 0 ? 70 : 17 + 12 * activity;
+        double damping = snap > 0 ? 1.6 : 2.;
+        spin += dt * stiffness * (stiffness * std::remainder(aim - angle, 2 * pi) - damping * spin);
         angle = std::remainder(angle + spin * dt, 2 * pi);
         p[0] = anchor();
 
         for (int i = 1; i <= n; ++i) {
             double air = 1.35 + .00024 * v[i].norm() / radius(i);
+            if (snap <= 0) {
+                // Damp rotation most when the grip slows, without pulling links straight.
+                Vec tangent = (p[i] - grip).normal();
+                double rate = (v[i] - delta * (.55 / dt)).dot(tangent) /
+                              std::max(tangent.dot(tangent), length * length);
+                double brake =
+                    2.5 - extraCurl + (1 - activity) * (3. + 14. * smooth(std::abs(rate) / 8.));
+                v[i] = v[i] - tangent * (rate * dt * brake);
+                air += 1. + 2.5 * (1 - activity);
+                v[i] = v[i] + (delta - v[i] * dt) * (coupling * (1. - .65 * i / n));
+            }
             v[i] = (v[i] + Vec{0, 2800 * scale * dt}) * (1 / (1 + dt * air));
             p[i] = p[i] + v[i] * dt;
         }
@@ -136,15 +158,26 @@ class Whip {
             if (p[i].x >= w - r || p[i].x <= r)
                 bounce(v[i].x, v[i].y);
         }
-        effects(motion.norm());
+        effects(motion, old[n], grip - delta);
     }
 
   private:
     static constexpr double pi = 3.141592653589793;
-    double w, h, side, spin = 0, snap = 0, cooldown = 0;
-    double airCooldown = 0, waveCooldown = 0, windup = 0, pending = 0;
-    Vec pendingAt, gesture, strikeDir;
+    double w, h, side, spin = 0, snap = 0, activity = 0;
+    double airCooldown = 0, sinceRelease = 1;
+    Vec gesture, strikeDir;
+    struct Swing {
+        Vec axis;
+        double travel = 0, handPeak = 0, tipPeak = 0, outwardPeak = 0;
+        bool returning = false;
+    } stroke, flight;
+    struct Sweep {
+        double angle = 0, quiet = 1, handPeak = 0, tipPeak = 0;
+        Vec lastMotion;
+        bool fired = false, turning = false;
+    } sweep;
     double strikeAngle = 0, forwardPeak = 0;
+    bool clickHit = false;
 
     static double smooth(double t) {
         t = std::clamp(t, 0., 1.);
@@ -154,72 +187,160 @@ class Whip {
     void guideStrike() {
         // Send a shrinking loop down the lash. Blend its moving target into
         // the free simulation before solving lengths and edge contacts.
-        double phase = std::clamp((.25 - snap) / .18, 0., 1.);
-        double front = .04 + 1.12 * phase * phase;
-        double strength = .30 * smooth((.285 - snap) / .09) * smooth(snap / .025);
+        double progress = std::clamp((.27 - snap) / .22, 0., 1.);
+        double phase = std::min(1., progress + .70 * std::pow(std::max(0., progress - .74), 2));
+        double front = .27 + .91 * phase * phase;
+        double strength = .30 * smooth((.32 - snap) / .095) * smooth(snap / .025);
         Vec goal = p[0];
-        double loopWidth = .20 - .13 * phase;
-        double turn = 1.95 + 1.05 * smooth(phase / .78);
+        double loopWidth = .40 - .27 * phase * phase;
+        double turn = 2.15 + 3.17 * smooth(phase / .44) - 2.12 * smooth((phase - .58) / .37);
+        double damping = .35 * smooth((.335 - snap) / .05) * (1 - smooth(phase / .38));
+        double arch = 1.1 * (1 - smooth((phase - .48) / .48));
         for (int i = 1; i <= n; ++i) {
-            double bendAngle = turn * smooth(.5 + (double(i) / n - front) / (2 * loopWidth));
+            double u = double(i) / n;
+            double bendAngle = turn * std::clamp(.5 + (u - front) / (2 * loopWidth), 0., 1.);
+            bendAngle -= arch * std::sin(pi * u);
             goal = goal + direction(strikeAngle + side * bendAngle) * length;
             Vec error = goal - p[i];
-            double damping = .28 * smooth((.305 - snap) / .05) * (1 - smooth(phase / .38));
             p[i] = p[i] + (error * strength).limit(scale * (6 + 30 * phase)) - v[i] * (damping * dt);
         }
     }
 
-    void effects(double handSpeed) {
-        cooldown = std::max(0., cooldown - dt);
-        waveCooldown = std::max(0., waveCooldown - dt);
+    void hit(Vec point, Vec axis, bool sonic) {
+        ++cracks;
+        crackAt = point;
+        flash = 1;
+        if (sonic) {
+            ++booms;
+            shockAt = crackAt;
+            shockDir = axis;
+            wave = 1;
+        }
+    }
+
+    // Track the tip relative to the moving grip, including the wind-up.
+    // Signed increments cancel reversals and unwrap at the +/-pi boundary.
+    void trackSweep(Vec motion, Vec oldTip, Vec oldGrip) {
+        constexpr double trigger = 1.5 * pi;
+        double speed = motion.norm();
+        if (speed > 350) {
+            if (sweep.quiet > .12 ||
+                (sweep.fired && (sweep.quiet > .04 || motion.dot(sweep.lastMotion) < 0)))
+                sweep = {};
+            sweep.quiet = 0;
+            sweep.lastMotion = motion;
+        } else {
+            sweep.quiet += dt;
+        }
+        if (sweep.quiet > .46 || sweep.fired)
+            return;
+        sweep.handPeak = std::max(sweep.handPeak, speed);
+        sweep.tipPeak = std::max(sweep.tipPeak, v[n].norm() / scale);
+        Vec a = oldTip - oldGrip, b = p[n] - grip;
+        double before = sweep.angle;
+        double stepAngle = std::atan2(a.normal().dot(b), a.dot(b));
+        sweep.angle += stepAngle;
+        sweep.turning =
+            std::abs(sweep.angle) > pi && std::abs(sweep.angle) - std::abs(before) > 1.6 * dt;
+        if (std::abs(before) >= trigger || std::abs(sweep.angle) < trigger || sweep.handPeak < 1350)
+            return;
+
+        // Intersect the segment with the 270-degree ray between physics ticks.
+        double remaining = std::copysign(trigger, sweep.angle) - before;
+        Vec ray = a * std::cos(remaining) + a.normal() * std::sin(remaining);
+        double start = ray.normal().dot(a), end = ray.normal().dot(b);
+        double t = start != end ? std::clamp(start / (start - end), 0., 1.) : 1.;
+        Vec tangent = ray.normal() * std::copysign(1. / std::max(ray.norm(), 1.e-9), stepAngle);
+        hit(oldTip + (p[n] - oldTip) * t, tangent, sweep.tipPeak > 8000 || sweep.handPeak > 4800);
+        sweep.fired = true;
+        stroke = flight = {};
+    }
+
+    // Keep the hand stroke and the wave travelling down the lash separate.
+    // The tip often reaches its peak speed behind the grip, before it unfolds.
+    void freeStrike(Vec motion) {
+        sinceRelease += dt;
+        double speed = motion.norm();
+        Vec tip = v[n] * (1 / scale);
+        // Use separate start and stop speeds so small fluctuations do not split a swipe.
+        if (stroke.handPeak > 0 && (speed < 850 || motion.dot(stroke.axis) < 0)) {
+            if (stroke.travel > 55 && stroke.handPeak > 1350) {
+                flight = stroke;
+                sinceRelease = 0;
+            }
+            stroke = {};
+        }
+        if (speed > 1050 || stroke.handPeak > 0) {
+            if (stroke.handPeak == 0) {
+                stroke.axis = motion * (1 / speed);
+                stroke.returning = sinceRelease < .4 && motion.dot(flight.axis) < 0;
+                // A quick reversal identifies the first movement as the wind-up.
+                if (stroke.returning && !flight.returning)
+                    flight = {};
+            }
+            Vec travel = stroke.axis * stroke.travel + motion * dt;
+            stroke.travel = travel.norm();
+            stroke.axis = travel * (1 / stroke.travel);
+            stroke.handPeak = std::max(stroke.handPeak, speed);
+            stroke.tipPeak = std::max(stroke.tipPeak, tip.dot(stroke.axis));
+        }
+        if (flight.handPeak == 0 || sinceRelease > .46)
+            return;
+        double forward = tip.dot(flight.axis);
+        flight.tipPeak = std::max(flight.tipPeak, forward);
+        if (!flight.returning && sinceRelease < .08)
+            return;
+        Vec reach = p[n] - p[0];
+        double extension = reach.dot(flight.axis) / (n * length);
+        bool atEdge = p[n].x <= radius(n) || p[n].x >= w - radius(n) || p[n].y <= radius(n) ||
+                      p[n].y >= h - radius(n);
+        if (extension <= 0)
+            return;
+        flight.outwardPeak = std::max(flight.outwardPeak, forward);
+        // Use only the part ahead of the grip to time the end of a partial opening.
+        bool slowing = flight.outwardPeak > 420 && forward < .32 * flight.outwardPeak;
+        if (!atEdge) {
+            if (forward <= 0 || extension < .08 || (extension < .86 && !slowing))
+                return;
+            // An unfolding loop can still be on its way to the 270-degree mark.
+            if (sweep.turning && sinceRelease < .42)
+                return;
+        }
+        if (flight.tipPeak > 4300 || (flight.handPeak > 2100 && flight.tipPeak > 1400)) {
+            hit(p[n], flight.axis, flight.tipPeak > 8000 || flight.handPeak > 4800);
+            sweep.fired = true;
+            stroke = flight = {};
+        }
+    }
+
+    void effects(Vec motion, Vec oldTip, Vec oldGrip) {
         airCooldown = std::max(0., airCooldown - dt);
-        windup = std::max(0., windup - dt);
         flash = std::max(0., flash - dt / .095);
         wave = std::max(0., wave - dt / .245);
-        if (handSpeed > 1350 || snap > 0)
-            windup = .34;
-        if (airCooldown == 0 && (handSpeed > 1800 || snap > .18)) {
+        if (airCooldown == 0 && (motion.norm() > 1800 || snap > .18)) {
             ++swishes;
             airCooldown = .42;
         }
         double speed = v[n].norm() / scale;
         std::move(trail.begin() + 1, trail.end(), trail.begin());
         trail.back() = {p[n], std::clamp((speed - 2900) / 5300, 0., 1.)};
-        bool overtaking = speed > 1.25 * v[0].norm() / scale;
-        // Ignore the return stroke. The crack belongs at the forward end.
         if (snap > 0) {
+            // A click owns its impact. A previous free swing cannot consume it.
+            if (snap < .13)
+                forwardPeak = std::max(forwardPeak, (v[n] - v[0]).dot(strikeDir) / scale);
             Vec reach = p[n] - p[0];
-            if (reach.dot(strikeDir) < .85 * n * length)
-                return;
-            forwardPeak = std::max(forwardPeak, v[n].dot(strikeDir) / scale);
-            if (reach.dot(strikeDir) < .985 * n * length ||
-                std::abs(reach.dot(strikeDir.normal())) > .015 * n * length)
-                return;
-            speed = forwardPeak;
-            overtaking = speed > 1.25 * v[0].norm() / scale;
-        }
-        // Let a fast tip build to a sonic crack before playing a softer one.
-        if (speed > 8000 && overtaking && windup > 0 && waveCooldown == 0) {
-            shockAt = crackAt = p[n];
-            shockDir = snap > 0 ? strikeDir : v[n] * (1. / v[n].norm());
-            wave = flash = 1;
-            ++booms;
-            ++cracks;
-            waveCooldown = .38;
-            cooldown = .28;
-            pending = 0;
-        } else if (pending > 0) {
-            pending -= dt;
-            if (pending <= 0) {
-                ++cracks;
-                crackAt = pendingAt;
-                flash = 1;
-                cooldown = .22;
+            bool unfolded = reach.dot(strikeDir) > .985 * n * length &&
+                            std::abs(reach.dot(strikeDir.normal())) < .015 * n * length;
+            // At the screen edge a clipped lash cannot reach full length.
+            if (!clickHit && snap < .09 && (unfolded || snap <= .055)) {
+                hit(p[n], strikeDir, forwardPeak > 8000);
+                clickHit = true;
             }
-        } else if (speed > 5200 && overtaking && windup > 0 && cooldown == 0) {
-            pendingAt = p[n];
-            pending = .025;
+            return;
         }
+        trackSweep(motion, oldTip, oldGrip);
+        if (!sweep.fired)
+            freeStrike(motion);
     }
     std::array<double, n + 1> invMass{};
     Vec clampGrip(Vec q) const {
